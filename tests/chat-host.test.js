@@ -51,7 +51,12 @@ async function setup(t, reply, quotaUsed = 5, nativeSelection = false) {
     } },
     effect(fn) { effects.push(fn()) }, provide(_name, value) { service = value; return () => {} },
     connection: { fetch: { register: () => () => {} } }, tools: { register: () => () => {} },
-    on(event, handler) { assert.equal(event, 'session/event'); listeners.push(handler) },
+    on(event, handler) {
+      if (event === 'agent/created') return () => {}
+      assert.equal(event, 'session/event')
+      listeners.push(handler)
+      return () => {}
+    },
     get: name => name === 'agents' ? { get: sessionId => nativeSelection ? agentFor(sessionId) : { model: { current: () => selection } } } : undefined,
   }, { chatFailover: true })
   function agentFor(sessionId) {

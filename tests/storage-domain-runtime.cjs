@@ -70,6 +70,16 @@ async function main() {
     await backend.close()
     backend = undefined
     messages.push({ test: 'fixed domain open, remember, close, fresh-backend reopen', passed: true, preferenceRestored: true })
+    const { openFastPreference } = await import(pathToFileURL(path.join(workspace, 'src/fast-preference.js')))
+    for (const [before, after] of [[false, true], [true, false], [false, false]]) {
+      const preference = await openFastPreference(createFacility())
+      assert.equal(preference.enabled(), before)
+      await preference.save(after)
+      await preference.close()
+      await backend.close()
+      backend = undefined
+    }
+    messages.push({ test: 'Fast preference persists both enabled and disabled across fresh-backend reopen', passed: true })
     console.log(JSON.stringify({ dshVersion: manifest.version, electronVersion: process.versions.electron, tests: messages }, null, 2))
   } finally {
     await backend?.close()

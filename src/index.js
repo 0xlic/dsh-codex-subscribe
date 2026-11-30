@@ -12,6 +12,7 @@ import { prepareImageExport } from './image-export.js'
 import { openImageAccountMemory } from './image-accounts.js'
 import { createModelCatalog } from './model-catalog.js'
 import { openModelCatalogStore } from './model-catalog-store.js'
+import { openFastPreference } from './fast-preference.js'
 import { createCodexUsage } from './codex-usage.js'
 import { prepareChatAccount } from './chat-account.js'
 import { createChatRouter } from './chat-failover.js'
@@ -92,14 +93,41 @@ export async function apply(ctx, config = {}) {
     },
   }) : undefined
   ctx.effect(() => () => { chatRouter?.dispose(); usage.dispose() })
-  // A user opt-in can affect Credits. Keep it in this running session only;
-  // don't inherit it in forks, other accounts/models, or after a restart.
   const fastBySession = new WeakMap()
   const getAgent = id => ctx.get?.('agents')?.get(id)
   const fastKey = (provider, model) => JSON.stringify([provider, model])
+  const fastPreference = await openFastPreference(ctx.storageDomain).catch(() => undefined)
+  if (fastPreference) ctx.effect(() => () => fastPreference.close())
+  ctx.on?.('agent/created', ({ agent, source }) => {
+    if (source !== 'startup' || !fastPreference?.enabled()) return
+    const session = agent?.session
+    const header = session?.header
+    if (!session || header?.isSeeded || header?.parentSession || header?.origin === 'subagent') return
+    // Snapshot at creation, not when the menu is opened or a request starts.
+    fastBySession.set(session, { inherit: true, enabled: new Set() })
+  })
+  function fastChoices(session, key) {
+    const state = fastBySession.get(session)
+    if (state?.inherit) {
+      // Only the first eligible pair inherits. An account/model change never
+      // carries the priority tier to an additional pair in this session.
+      state.inherit = false
+      state.enabled.add(key)
+    }
+    return state?.enabled
+  }
   function isFastEnabled({ sessionId, provider, model }) {
-    const session = getAgent(sessionId)?.session
-    return !!session && fastBySession.get(session)?.has(fastKey(provider, model)) === true
+    const agent = getAgent(sessionId)
+    const session = agent?.session
+    const state = session && fastBySession.get(session)
+    if (!state) return false
+    const key = fastKey(provider, model)
+    if (state.inherit) {
+      const selection = agent.model.current()
+      if (selection?.provider !== provider || selection.model !== model) return false
+      fastChoices(session, key)
+    }
+    return state.enabled.has(key)
   }
   const subscriptions = new Subscriptions({
     chatRouter,
@@ -186,7 +214,7 @@ export async function apply(ctx, config = {}) {
     })))
   }
 
-  function fastSetting(input, write) {
+  async function fastSetting(input, write) {
     const { sessionId, provider, model, enabled } = input
     if ([sessionId, provider, model].some(value => typeof value !== 'string' || !value || value.length > 256)
       || (write && typeof enabled !== 'boolean')) throw new UserError('Invalid Fast mode setting')
@@ -199,12 +227,16 @@ export async function apply(ctx, config = {}) {
       return { supported: false, enabled: false }
     }
     const key = fastKey(provider, model)
-    let choices = fastBySession.get(agent.session)
-    if (write && enabled) {
-      if (!choices) fastBySession.set(agent.session, choices = new Set())
+    if (!write) return { supported: true, enabled: fastChoices(agent.session, key)?.has(key) === true }
+    if (!fastPreference) throw new UserError('Fast mode preference cannot be saved in this profile')
+    try { await fastPreference.save(enabled) }
+    catch { throw new UserError('Fast mode preference could not be saved') }
+    let choices = fastChoices(agent.session, key)
+    if (enabled) {
+      if (!choices) fastBySession.set(agent.session, { enabled: choices = new Set() })
       choices.add(key)
-    } else if (write) choices?.delete(key)
-    return { supported: true, enabled: choices?.has(key) === true }
+    } else choices?.delete(key)
+    return { supported: true, enabled }
   }
   async function dispatch(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new UserError('Invalid operation')
